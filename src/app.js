@@ -22,6 +22,10 @@
   let current = 'Individual_Items';
   let notice = '';
   let noticeType = 'success';
+  let receiptState = { delivery: null, photoDataUrl: '', scanned: [], transactionId: '', message: '', messageType: 'success' };
+  let scannerControls = null;
+  let scannerReader = null;
+  let barcodeScannerLoader = null;
 
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -38,7 +42,7 @@
     const url = window.APP_CONFIG?.API_URL;
     if (!url) throw Error('Set API_URL in config.js to the deployed Apps Script Web App URL.');
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
+    const timeout = setTimeout(() => controller.abort(), action === 'receiveDelivery' ? 60000 : 30000);
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -60,6 +64,7 @@
       clearTimeout(timeout);
     }
   }
+
   function showLogin() {
     root.innerHTML = `
       <main class="login-wrap">
@@ -101,6 +106,7 @@
   }
 
   async function render() {
+    stopReceiptCamera();
     if (!token) return showLogin();
     try {
       if (!user) user = (await api('me')).user;
@@ -199,6 +205,9 @@
   }
 
   function cellMarkup(cell, column) {
+    if (cell && typeof cell === 'object' && cell.type === 'receipt-photo') {
+      return `<button class="secondary-action small-action" type="button" data-photo-do="${esc(cell.deliveryId)}">View photo</button>`;
+    }
     const text = String(cell ?? '—');
     if (column === 'Status' || column === 'Account') {
       const tone = text.toLowerCase().replace(/[^a-z]+/g, '-');
@@ -238,15 +247,280 @@
 
   function deliveryTable(items) {
     return {
-      columns: ['Delivery ID', 'Status', 'From', 'To', 'Created'],
+      columns: ['Delivery ID', 'Status', 'From', 'To', 'Created', 'Receipt proof'],
       rows: items.map((item) => [
         value(item, 'deliveryId', 'DO_ID'),
         value(item, 'status', 'Status'),
         locationText(value(item, 'fromCompany'), value(item, 'fromBranch')) || value(item, 'From_Location'),
         locationText(value(item, 'toCompany'), value(item, 'toBranch')) || value(item, 'To_Location'),
         value(item, 'createdAt', 'Created_At'),
+        value(item, 'receiptPhotoFileId') ? { type: 'receipt-photo', deliveryId: value(item, 'deliveryId', 'DO_ID') } : 'No photo',
       ]),
     };
+  }
+
+  function receiveLookupMarkup() {
+    return `<form class="receive-lookup form-stack" id="receive-lookup">
+      <label for="receive-delivery-id">Delivery Order ID</label>
+      <div class="scan-row"><input id="receive-delivery-id" name="deliveryId" autocomplete="off" required placeholder="Scan or enter DO ID"><button class="secondary-action" type="submit">Open DO</button></div>
+    </form><div id="receive-workspace"></div>`;
+  }
+
+  function bindReceiptPhotoButtons() {
+    document.querySelectorAll('[data-photo-do]').forEach((button) => {
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const result = await api('getDeliveryPhoto', { deliveryId: button.dataset.photoDo });
+          showReceiptPhoto(result.dataUrl);
+        } catch (error) {
+          notice = error.message;
+          noticeType = 'error';
+          await render();
+        } finally {
+          button.disabled = false;
+        }
+      };
+    });
+  }
+
+  function showReceiptPhoto(dataUrl) {
+    const overlay = document.createElement('div');
+    overlay.className = 'receipt-photo-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', 'Delivery receipt photo');
+    overlay.innerHTML = `<div class="receipt-photo-card"><button class="secondary-action small-action receipt-photo-close" type="button">Close</button><img alt="Delivery receipt proof" src="${esc(dataUrl)}"></div>`;
+    const close = () => overlay.remove();
+    overlay.onclick = (event) => { if (event.target === overlay) close(); };
+    overlay.querySelector('.receipt-photo-close').onclick = close;
+    document.body.append(overlay);
+  }
+
+  function loadBarcodeScanner() {
+    if (window.ZXingBrowser?.BrowserMultiFormatReader) return Promise.resolve(window.ZXingBrowser);
+    if (barcodeScannerLoader) return barcodeScannerLoader;
+    barcodeScannerLoader = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://unpkg.com/@zxing/browser@0.2.1/umd/zxing-browser.min.js';
+      script.async = true;
+      script.onload = () => window.ZXingBrowser?.BrowserMultiFormatReader
+        ? resolve(window.ZXingBrowser)
+        : reject(new Error('Camera barcode reader could not start. Use the barcode input below.'));
+      script.onerror = () => reject(new Error('Camera barcode reader could not load. Check your connection or use the barcode input below.'));
+      document.head.append(script);
+    }).catch((error) => { barcodeScannerLoader = null; throw error; });
+    return barcodeScannerLoader;
+  }
+
+  function stopReceiptCamera() {
+    try { scannerControls?.stop?.(); } catch { /* The camera may already be stopped. */ }
+    const video = $('#receipt-video');
+    video?.srcObject?.getTracks?.().forEach((track) => track.stop());
+    scannerControls = null;
+    scannerReader = null;
+    const panel = $('#receipt-camera-panel');
+    if (panel) panel.hidden = true;
+  }
+
+  function updateReceiptProgress() {
+    if (!receiptState.delivery) return;
+    const total = receiptState.delivery.items.length;
+    const count = receiptState.scanned.length;
+    const counter = $('#receipt-count');
+    const confirm = $('#confirm-receipt');
+    if (counter) counter.textContent = `${count} of ${total} items scanned`;
+    if (confirm) confirm.disabled = !receiptState.photoDataUrl || count !== total;
+    const list = $('#receipt-scan-list');
+    if (list) {
+      const byBarcode = new Map(receiptState.delivery.items.map((item) => [String(item.barcode), item]));
+      list.innerHTML = receiptState.scanned.map((barcode) => {
+        const item = byBarcode.get(barcode);
+        return `<li><span>${esc(item?.productName || 'Item')} <span class="key-value">${esc(barcode)}</span></span><button type="button" class="text-action" data-remove-receipt-barcode="${esc(barcode)}" aria-label="Remove ${esc(barcode)}">Remove</button></li>`;
+      }).join('');
+      list.querySelectorAll('[data-remove-receipt-barcode]').forEach((button) => {
+        button.onclick = () => {
+          receiptState.scanned = receiptState.scanned.filter((barcode) => barcode !== button.dataset.removeReceiptBarcode);
+          receiptState.message = '';
+          updateReceiptProgress();
+        };
+      });
+    }
+    const message = $('#receipt-message');
+    if (message) {
+      message.className = receiptState.message ? `notice ${receiptState.messageType}` : 'receipt-message';
+      message.textContent = receiptState.message;
+    }
+  }
+
+  function recordReceiptBarcode(rawValue) {
+    const barcode = String(rawValue || '').trim();
+    if (!barcode || !receiptState.delivery) return;
+    const item = receiptState.delivery.items.find((entry) => String(entry.barcode) === barcode);
+    if (!item) {
+      receiptState.message = 'This barcode is not on this Delivery Order.';
+      receiptState.messageType = 'error';
+      updateReceiptProgress();
+      return;
+    }
+    if (receiptState.scanned.includes(barcode)) {
+      receiptState.message = 'This item has already been scanned.';
+      receiptState.messageType = 'error';
+      updateReceiptProgress();
+      return;
+    }
+    receiptState.scanned.push(barcode);
+    receiptState.message = `${item.productName} scanned.`;
+    receiptState.messageType = 'success';
+    updateReceiptProgress();
+    if (receiptState.scanned.length === receiptState.delivery.items.length) stopReceiptCamera();
+  }
+
+  function compressReceiptPhoto(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !String(file.type || '').startsWith('image/')) return reject(new Error('Choose a photo of the received delivery.'));
+      if (file.size > 15000000) return reject(new Error('Photo is too large. Retake it with the camera.'));
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        const scale = Math.min(1, 1280 / Math.max(image.naturalWidth, image.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(url);
+          if (!blob) return reject(new Error('The photo could not be prepared. Please retake it.'));
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error('The photo could not be read. Please retake it.'));
+          reader.readAsDataURL(blob);
+        }, 'image/jpeg', 0.76);
+      };
+      image.onerror = () => { URL.revokeObjectURL(url); reject(new Error('The photo could not be opened. Please retake it.')); };
+      image.src = url;
+    });
+  }
+
+  function updateReceiptWorkspace() {
+    const host = $('#receive-workspace');
+    if (!host) return;
+    stopReceiptCamera();
+    if (!receiptState.delivery) { host.innerHTML = ''; return; }
+    const delivery = receiptState.delivery;
+    host.innerHTML = `<section class="receive-workspace" aria-labelledby="receive-workspace-title">
+      <div class="receive-summary"><h4 id="receive-workspace-title">DO ${esc(delivery.deliveryId)}</h4><p>${esc(locationText(delivery.fromCompany, delivery.fromBranch))} <span aria-hidden="true">→</span> ${esc(locationText(delivery.toCompany, delivery.toBranch))}</p></div>
+      <label class="photo-label" for="receipt-photo">Receipt photo <span>Required</span></label>
+      <input id="receipt-photo" type="file" accept="image/*" capture="environment" aria-describedby="receipt-photo-help">
+      <p class="field-help" id="receipt-photo-help">Take one clear photo of the delivered items. The app saves it with this DO.</p>
+      ${receiptState.photoDataUrl ? `<img class="receipt-photo-preview" alt="Receipt photo preview" src="${esc(receiptState.photoDataUrl)}">` : ''}
+      <div class="receipt-scan-head"><div><h4>Scan item barcodes</h4><p class="muted">Scan every item listed on this DO.</p></div><span class="scan-count" id="receipt-count"></span></div>
+      <button class="secondary-action camera-action" id="start-receipt-camera" type="button">Open camera scanner</button>
+      <div class="receipt-camera-panel" id="receipt-camera-panel" hidden><video id="receipt-video" playsinline muted></video><button class="secondary-action small-action" id="stop-receipt-camera" type="button">Stop camera</button></div>
+      <div class="manual-scan"><label for="manual-receipt-barcode">Barcode</label><div class="scan-row"><input id="manual-receipt-barcode" autocomplete="off" placeholder="Manual entry or scanner"><button class="secondary-action" id="add-receipt-barcode" type="button">Add</button></div></div>
+      <ul class="receipt-scan-list" id="receipt-scan-list" aria-live="polite"></ul>
+      <div id="receipt-message" class="receipt-message" role="status"></div>
+      <button class="primary-action" id="confirm-receipt" type="button">Confirm received</button>
+    </section>`;
+
+    const photoInput = $('#receipt-photo');
+    photoInput.onchange = async () => {
+      const file = photoInput.files?.[0];
+      if (!file) return;
+      receiptState.message = 'Preparing photo…';
+      receiptState.messageType = 'success';
+      updateReceiptProgress();
+      try {
+        receiptState.photoDataUrl = await compressReceiptPhoto(file);
+        receiptState.message = 'Receipt photo ready.';
+        receiptState.messageType = 'success';
+        host.querySelectorAll('.receipt-photo-preview').forEach((preview) => preview.remove());
+        const preview = document.createElement('img');
+        preview.className = 'receipt-photo-preview';
+        preview.alt = 'Receipt photo preview';
+        preview.src = receiptState.photoDataUrl;
+        $('#receipt-photo-help').after(preview);
+      } catch (error) {
+        receiptState.photoDataUrl = '';
+        receiptState.message = error.message;
+        receiptState.messageType = 'error';
+        host.querySelectorAll('.receipt-photo-preview').forEach((preview) => preview.remove());
+      }
+      updateReceiptProgress();
+    };
+    $('#start-receipt-camera').onclick = async () => {
+      const button = $('#start-receipt-camera');
+      button.disabled = true;
+      const panel = $('#receipt-camera-panel');
+      panel.hidden = false;
+      try {
+        const ZXingBrowser = await loadBarcodeScanner();
+        scannerReader = new ZXingBrowser.BrowserMultiFormatReader();
+        scannerControls = await scannerReader.decodeFromConstraints(
+          { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+          $('#receipt-video'),
+          (result) => { if (result) recordReceiptBarcode(result.getText?.() || result.text); },
+        );
+        receiptState.message = 'Point the camera at each item barcode.';
+        receiptState.messageType = 'success';
+      } catch (error) {
+        panel.hidden = true;
+        receiptState.message = error.name === 'NotAllowedError'
+          ? 'Allow camera access in Safari to scan barcodes.'
+          : error.name === 'NotFoundError'
+            ? 'No camera was found. Use manual barcode entry.'
+            : error.message || 'Camera scanner could not start. Use manual barcode entry.';
+        receiptState.messageType = 'error';
+      } finally {
+        button.disabled = false;
+        updateReceiptProgress();
+      }
+    };
+    $('#stop-receipt-camera').onclick = stopReceiptCamera;
+    const manualInput = $('#manual-receipt-barcode');
+    const addManualBarcode = () => {
+      recordReceiptBarcode(manualInput.value);
+      manualInput.value = '';
+      manualInput.focus();
+    };
+    $('#add-receipt-barcode').onclick = addManualBarcode;
+    manualInput.onkeydown = (event) => { if (event.key === 'Enter') { event.preventDefault(); addManualBarcode(); } };
+    $('#confirm-receipt').onclick = async () => {
+      if (!receiptState.photoDataUrl) {
+        receiptState.message = 'Take the required receipt photo before confirming.';
+        receiptState.messageType = 'error';
+        updateReceiptProgress();
+        return;
+      }
+      if (receiptState.scanned.length !== delivery.items.length) {
+        receiptState.message = 'Scan every item on this DO before confirming.';
+        receiptState.messageType = 'error';
+        updateReceiptProgress();
+        return;
+      }
+      const button = $('#confirm-receipt');
+      button.disabled = true;
+      button.textContent = 'Saving receipt…';
+      try {
+        await api('receiveDelivery', {
+          deliveryId: delivery.deliveryId,
+          barcodes: receiptState.scanned.slice(),
+          photoDataUrl: receiptState.photoDataUrl,
+          transactionId: receiptState.transactionId,
+        });
+        receiptState = { delivery: null, photoDataUrl: '', scanned: [], transactionId: '', message: '', messageType: 'success' };
+        notice = 'Delivery received. Scanned items are now assigned to this branch.';
+        noticeType = 'success';
+        await render();
+      } catch (error) {
+        receiptState.message = error.message;
+        receiptState.messageType = 'error';
+        updateReceiptProgress();
+        button.disabled = false;
+        button.textContent = 'Confirm received';
+      }
+    };
+    updateReceiptProgress();
   }
 
   function userTable(items) {
@@ -363,14 +637,14 @@
                 <div class="form-field"><label for="field-delivery-location">Destination</label><select id="field-delivery-location" name="location" required>${locationOptions(user.company, user.branch)}</select></div>
                 <button class="primary-action" type="submit">Send items</button>
               </form>
-              <form class="form-card form-stack" id="receive">
-                <h3>Confirm receiving</h3>
-                ${formField('Delivery ID', 'deliveryId', { required: true })}
-                <button class="secondary-action" type="submit">Confirm delivery</button>
-              </form>
+              <section class="receive-panel">
+                <h3>Receive delivery</h3>
+                <p class="muted">Open the DO, take one photo, scan the items, then confirm once.</p>
+                ${receiveLookupMarkup()}
+              </section>
             </div>`;
         } else {
-          tools = `<div class="section-heading"><h3>Confirm receiving</h3><p>Confirm only deliveries addressed to your assigned branch.</p></div><form class="form-card form-stack compact-form" id="receive">${formField('Delivery ID', 'deliveryId', { required: true })}<button class="primary-action" type="submit">Confirm delivery</button></form>`;
+          tools = `<div class="section-heading"><h3>Receive delivery</h3><p>Open the DO addressed to your branch, take one photo, scan the items, then confirm once.</p></div>${receiveLookupMarkup()}`;
         }
         table = deliveryTable(items);
         emptyText = 'No deliveries are listed for your branch or shared KL Order stock.';
@@ -389,6 +663,8 @@
         ${tableMarkup(table.columns, table.rows, emptyText)}`;
       $('#refresh').onclick = loadContent;
       bindForms();
+      updateReceiptWorkspace();
+      bindReceiptPhotoButtons();
     } catch (error) {
       content.innerHTML = `<div class="notice error" role="alert"><strong>Could not load ${esc(labels[current].toLowerCase())}.</strong><p>${esc(error.message)}</p><button class="secondary-action" id="retry" type="button">Try again</button></div>`;
       $('#retry').onclick = loadContent;
@@ -461,12 +737,26 @@
       }), 'Delivery sent. Stock remains in transit until the receiving branch confirms it.');
     };
 
-    const receive = $('#receive');
-    if (receive) receive.onsubmit = (event) => {
+    const receiveLookup = $('#receive-lookup');
+    if (receiveLookup) receiveLookup.onsubmit = async (event) => {
       event.preventDefault();
-      const form = new FormData(receive);
-      return act(receive, () => api('receiveDelivery', { deliveryId: form.get('deliveryId'), transactionId: crypto.randomUUID() }), 'Delivery received into this branch.');
+      const form = new FormData(receiveLookup);
+      const button = receiveLookup.querySelector('button[type="submit"]');
+      const host = $('#receive-workspace');
+      button.disabled = true;
+      button.textContent = 'Opening…';
+      try {
+        const result = await api('getDeliveryForReceive', { deliveryId: form.get('deliveryId') });
+        receiptState = { delivery: result.delivery, photoDataUrl: '', scanned: [], transactionId: `receive-${result.delivery.deliveryId}`, message: '', messageType: 'success' };
+        updateReceiptWorkspace();
+      } catch (error) {
+        host.innerHTML = `<div class="notice error" role="alert">${esc(error.message)}</div>`;
+      } finally {
+        button.disabled = false;
+        button.textContent = 'Open DO';
+      }
     };
+    if (receiveLookup) loadBarcodeScanner().catch(() => {});
 
     const newUser = $('#new-user');
     if (newUser) newUser.onsubmit = (event) => {
@@ -482,3 +772,4 @@
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   render();
 })();
+
