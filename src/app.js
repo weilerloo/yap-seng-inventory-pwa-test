@@ -22,6 +22,7 @@
   let current = 'Individual_Items';
   let notice = '';
   let noticeType = 'success';
+  let renderSequence = 0;
   let receiptState = { delivery: null, photoDataUrl: '', scanned: [], transactionId: '', message: '', messageType: 'success' };
   let scannerControls = null;
   let scannerReader = null;
@@ -106,10 +107,12 @@
   }
 
   async function render() {
+    const renderId = ++renderSequence;
     stopReceiptCamera();
     if (!token) return showLogin();
     try {
       if (!user) user = (await api('me')).user;
+      if (renderId !== renderSequence) return;
       const tabs = ['Individual_Items', 'Delivery_Orders', 'Stock_Movements', 'Inventory_Summary'];
       if (isAdmin()) tabs.splice(1, 0, 'Products', 'Users');
       root.innerHTML = `
@@ -134,23 +137,24 @@
           <main id="content" class="panel content-panel" aria-live="polite"></main>
         </div>`;
 
-      $('#logout').onclick = async () => {
+      root.querySelector('#logout')?.addEventListener('click', async () => {
         try { await api('logout'); } catch { /* The local session still needs to be cleared. */ }
         token = '';
         user = null;
         sessionStorage.removeItem('ysg-token');
         notice = '';
         showLogin();
-      };
-      document.querySelectorAll('[data-tab]').forEach((button) => {
+      });
+      root.querySelectorAll('[data-tab]').forEach((button) => {
         button.onclick = () => {
           current = button.dataset.tab;
           notice = '';
           render();
         };
       });
-      await loadContent();
+      await loadContent(renderId);
     } catch (error) {
+      if (renderId !== renderSequence) return;
       token = '';
       user = null;
       sessionStorage.removeItem('ysg-token');
@@ -547,17 +551,21 @@
     };
   }
 
-  async function loadContent() {
-    const content = $('#content');
+  async function loadContent(renderId = renderSequence) {
+    const content = root.querySelector('#content');
+    if (!content || renderId !== renderSequence) return;
     content.innerHTML = `<div class="loading-state"><span class="loading-dot"></span>Loading ${esc(labels[current].toLowerCase())}…</div>`;
     try {
       const result = await api('list', { entity: current });
+      if (renderId !== renderSequence) return;
       const items = result.items || [];
       const productsResult = ['Individual_Items', 'Inventory_Summary', 'Stock_Movements'].includes(current)
         ? await api('list', { entity: 'Products' }) : { items: [] };
+      if (renderId !== renderSequence) return;
       const products = productsResult.items || [];
       const inventoryResult = current === 'Stock_Movements'
         ? await api('list', { entity: 'Individual_Items' }) : { items: [] };
+      if (renderId !== renderSequence) return;
       const productOptions = products.map((product) => {
         const id = value(product, 'productId', 'Product_ID');
         const name = value(product, 'name', 'Product_Name');
@@ -661,13 +669,14 @@
         <div class="content-heading"><div><h1>${esc(labels[current])}</h1><p>${esc(user.company)} / ${esc(user.branch)}</p></div><button class="secondary-action small-action" id="refresh" type="button">Refresh</button></div>
         ${tools}
         ${tableMarkup(table.columns, table.rows, emptyText)}`;
-      $('#refresh').onclick = loadContent;
+      content.querySelector('#refresh')?.addEventListener('click', () => loadContent(renderId));
       bindForms();
       updateReceiptWorkspace();
       bindReceiptPhotoButtons();
     } catch (error) {
+      if (renderId !== renderSequence) return;
       content.innerHTML = `<div class="notice error" role="alert"><strong>Could not load ${esc(labels[current].toLowerCase())}.</strong><p>${esc(error.message)}</p><button class="secondary-action" id="retry" type="button">Try again</button></div>`;
-      $('#retry').onclick = loadContent;
+      content.querySelector('#retry')?.addEventListener('click', () => loadContent(renderId));
     }
   }
 
@@ -772,4 +781,3 @@
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   render();
 })();
-
