@@ -37,17 +37,29 @@
   async function api(action, data = {}) {
     const url = window.APP_CONFIG?.API_URL;
     if (!url) throw Error('Set API_URL in config.js to the deployed Apps Script Web App URL.');
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action, token, ...data }),
-    });
-    let result;
-    try { result = await response.json(); } catch { throw Error('The API returned an unreadable response. Try again.'); }
-    if (!response.ok || result.ok === false) throw Error(result.error || `Request failed (${response.status}). Try again.`);
-    return result;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action, token, ...data }),
+        signal: controller.signal,
+      });
+      let result;
+      try { result = await response.json(); } catch { throw Error('The API returned an unreadable response. Try again.'); }
+      if (!response.ok || result.ok === false) throw Error(result.error || `Request failed (${response.status}). Try again.`);
+      return result;
+    } catch (error) {
+      if (error.name === 'AbortError') throw Error('The inventory server took too long to respond. Check your connection and try again.');
+      if (error instanceof TypeError || /Load failed|Failed to fetch/i.test(error.message || '')) {
+        throw Error('Could not reach the inventory server. Check your connection and try again.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
-
   function showLogin() {
     root.innerHTML = `
       <main class="login-wrap">
